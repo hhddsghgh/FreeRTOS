@@ -98,7 +98,7 @@
 #define configUSE_TICK_HOOK                   0                              /* 是否启用 Tick 钩子函数 vApplicationTickHook。 */
 #define configUSE_MALLOC_FAILED_HOOK          0                              /* 内存分配失败时是否回调 vApplicationMallocFailedHook。 */
 #define configUSE_DAEMON_TASK_STARTUP_HOOK    0                              /* 定时器服务任务启动时是否回调启动钩子。 */
-#define configCHECK_FOR_STACK_OVERFLOW        0                              /* 栈溢出检测级别，0 表示关闭。 */
+#define configCHECK_FOR_STACK_OVERFLOW        2                              /* 栈溢出检测级别，0 表示关闭。 */
 
 /******************************************************************************/
 /* Run time and task stats gathering related definitions. *********************/

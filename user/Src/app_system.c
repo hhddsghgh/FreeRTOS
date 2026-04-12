@@ -12,6 +12,8 @@
 #include "event_groups.h"
 #include "queue.h"
 #include "semphr.h"
+#include "stm32f1xx_hal_def.h"
+#include "stm32f1xx_hal_uart.h"
 #include "task.h"
 #include "timers.h"
 #include <stdarg.h>
@@ -529,4 +531,22 @@ void HAL_GPIO_EXTI_Callback(uint16_t gpio_pin)
 
     xTimerStartFromISR(g_button_debounce_timer, &higher_priority_task_woken);
     portYIELD_FROM_ISR(higher_priority_task_woken);
+}
+
+void vApplicationStackOverflowHook( TaskHandle_t xTask,char * pcTaskName )
+{
+    (void)xTask;
+    taskDISABLE_INTERRUPTS();
+
+    const char*name=(pcTaskName!=NULL)?pcTaskName:"unknow";
+    const char*prefix="Stack overflowed";
+    const char*buffer="\r\n";
+
+    HAL_UART_Transmit(&huart1,(uint8_t *)prefix,(uint16_t)strlen(prefix),HAL_MAX_DELAY);
+    HAL_UART_Transmit(&huart1,(uint8_t *)name,(uint16_t)strlen(name),HAL_MAX_DELAY);
+    HAL_UART_Transmit(&huart1,(uint8_t *)buffer,(uint16_t)strlen(buffer),HAL_MAX_DELAY);
+
+    while(1)
+    {
+    }
 }
