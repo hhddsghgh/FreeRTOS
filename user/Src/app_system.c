@@ -10,6 +10,7 @@
 #include "../Inc/dwt.h"
 #include "FreeRTOS.h"
 #include "event_groups.h"
+#include "portmacro.h"
 #include "queue.h"
 #include "semphr.h"
 #include "stm32f1xx_hal_def.h"
@@ -47,11 +48,24 @@ typedef struct
     UBaseType_t ui_stack_min;
 } app_runtime_state_t;
 
+typedef struct
+{
+    UBaseType_t threshold;
+    uint8_t warning_flag;
+} app_stack_warning_t;
+
+static app_stack_warning_t g_emergency_stack_warning = {20U, 0U};
+static app_stack_warning_t g_monitor_stack_warning = {20U, 0U};
+static app_stack_warning_t g_data_stack_warning = {24U, 0U};
+static app_stack_warning_t g_comm_stack_warning = {32U, 0U};
+static app_stack_warning_t g_ui_stack_warning = {24U, 0U};
+
 /* 任务间协作用到的内核对象集中放在这里，方便整体查看系统拓扑。 */
 static EventGroupHandle_t g_app_events;
 static QueueHandle_t g_ui_queue;
 static QueueHandle_t g_comm_queue;
 static SemaphoreHandle_t g_uart_rx_semaphore;
+static SemaphoreHandle_t g_uart_tx_mutex;
 static SemaphoreHandle_t g_emergency_semaphore;
 static SemaphoreHandle_t g_i2c_mutex;
 static TimerHandle_t g_heartbeat_timer;
@@ -66,6 +80,8 @@ static TaskHandle_t g_ui_task_handle;
 
 static app_runtime_state_t g_app_state;
 static IWDG_HandleTypeDef g_iwdg;
+static uint8_t g_smoke_available;
+static uint8_t g_oled_available;
 static uint8_t g_uart_dma_buffer[APP_UART_RX_BUFFER_SIZE];
 static char g_uart_command_buffer[APP_UART_RX_BUFFER_SIZE];
 static volatile uint16_t g_uart_command_length;
@@ -79,6 +95,7 @@ static void App_HeartbeatTimerCallback(TimerHandle_t timer);
 static void App_ButtonDebounceCallback(TimerHandle_t timer);
 static void App_StartUartReception(void);
 static void App_SendReply(const char *format, ...);
+static void App_CheckStackWarning(UBaseType_t stack_min, const char *name, app_stack_warning_t *state);
 static uint8_t App_FlashSelfTest(void);
 static void App_DrainCommQueue(void);
 static uint8_t App_ClearAlarmIfSafe(void);
@@ -94,34 +111,48 @@ void App_SystemInit(void)
     MX_GPIO_Init();
     BSP_Board_Init();
     MX_USART1_UART_Init();
+    App_SendReply("BOOT,UART=USART1,BAUD=115200\r\n");
     DWT_Init();
     MX_I2C1_Init();
     DHT11_GPIO_Config();
 
-    if (BSP_Smoke_Init() != HAL_OK)
+    g_smoke_available = (uint8_t)(BSP_Smoke_Init() == HAL_OK);
+    if (!g_smoke_available)
     {
-        Error_Handler();
+        App_SendReply("WARNING,SMOKE=INIT_FAILED\r\n");
     }
 
-    App_WatchdogInit();
-    OLED_Init();
+    g_oled_available = (uint8_t)(OLED_CheckDevice(OLED_SLAVER_ADDR) == SUCCESS);
+    if (g_oled_available)
+    {
+        OLED_Init();
+    }
+    else
+    {
+        App_SendReply("WARNING,OLED=NOT_FOUND\r\n");
+    }
 
     /* UI/Comm 只关心“最新值”，所以队列长度设计为 1 并用覆盖写入。 */
     g_app_events = xEventGroupCreate();
     g_ui_queue = xQueueCreate(1, sizeof(app_sensor_frame_t));
     g_comm_queue = xQueueCreate(1, sizeof(app_sensor_frame_t));
     g_uart_rx_semaphore = xSemaphoreCreateBinary();
+    g_uart_tx_mutex = xSemaphoreCreateMutex();
     g_emergency_semaphore = xSemaphoreCreateBinary();
     g_i2c_mutex = xSemaphoreCreateMutex();
     g_heartbeat_timer = xTimerCreate("heart", pdMS_TO_TICKS(APP_HEARTBEAT_PERIOD_MS), pdTRUE, NULL, App_HeartbeatTimerCallback);
     g_button_debounce_timer = xTimerCreate("button", pdMS_TO_TICKS(APP_BUTTON_DEBOUNCE_MS), pdFALSE, NULL, App_ButtonDebounceCallback);
 
     if ((g_app_events == NULL) || (g_ui_queue == NULL) || (g_comm_queue == NULL) ||
-        (g_uart_rx_semaphore == NULL) || (g_emergency_semaphore == NULL) ||
+        (g_uart_rx_semaphore == NULL) || (g_uart_tx_mutex == NULL) ||
+        (g_emergency_semaphore == NULL) ||
         (g_i2c_mutex == NULL) || (g_heartbeat_timer == NULL) || (g_button_debounce_timer == NULL))
     {
+        App_SendReply("ERROR,RTOS_OBJECT_CREATE,HEAP_FREE=%u\r\n", (unsigned)xPortGetFreeHeapSize());
         Error_Handler();
     }
+
+    App_SendReply("RTOS,OBJECTS=OK,HEAP_FREE=%u\r\n", (unsigned)xPortGetFreeHeapSize());
 
     App_StartUartReception();
     xTimerStart(g_heartbeat_timer, 0U);
@@ -134,30 +165,31 @@ void App_SystemInit(void)
     }
     else
     {
+        App_SendReply("ERROR,FLASH_SELF_TEST\r\n");
         Error_Handler();
     }
 }
 
 void App_CreateTasks(void)
 {
-    BaseType_t ok = pdPASS;
-
     /* 任务优先级按文档要求从“安全响应”到“界面刷新”依次降低。 */
-    ok &= xTaskCreate(App_EmergencyTask, "emergency", 256U, NULL, 5U, &g_emergency_task_handle);
-    ok &= xTaskCreate(App_SystemMonitorTask, "monitor", 256U, NULL, 4U, &g_monitor_task_handle);
-    ok &= xTaskCreate(App_DataAcqTask, "data_acq", 320U, NULL, 3U, &g_data_task_handle);
-    ok &= xTaskCreate(App_CommTask, "comm", 384U, NULL, 2U, &g_comm_task_handle);
-    ok &= xTaskCreate(App_UIDisplayTask, "display", 384U, NULL, 1U, &g_ui_task_handle);
-
-    if (ok != pdPASS)
+    if ((xTaskCreate(App_EmergencyTask, "emergency", 256U, NULL, 5U, &g_emergency_task_handle) != pdPASS) ||
+        (xTaskCreate(App_SystemMonitorTask, "monitor", 256U, NULL, 4U, &g_monitor_task_handle) != pdPASS) ||
+        (xTaskCreate(App_DataAcqTask, "data_acq", 320U, NULL, 3U, &g_data_task_handle) != pdPASS) ||
+        (xTaskCreate(App_CommTask, "comm", 384U, NULL, 2U, &g_comm_task_handle) != pdPASS) ||
+        (xTaskCreate(App_UIDisplayTask, "display", 384U, NULL, 1U, &g_ui_task_handle) != pdPASS))
     {
+        App_SendReply("ERROR,TASK_CREATE,HEAP_FREE=%u\r\n", (unsigned)xPortGetFreeHeapSize());
         Error_Handler();
     }
+
+    App_SendReply("RTOS,TASKS=OK,HEAP_FREE=%u\r\n", (unsigned)xPortGetFreeHeapSize());
 }
 
 void App_StartScheduler(void)
 {
     vTaskStartScheduler();
+    App_SendReply("ERROR,SCHEDULER_START,HEAP_FREE=%u\r\n", (unsigned)xPortGetFreeHeapSize());
     Error_Handler();
 }
 
@@ -181,21 +213,41 @@ static void App_EmergencyTask(void *argument)
         }
     }
 }
+static void App_CheckStackWarning(UBaseType_t stack_min, const char *name, app_stack_warning_t *state)
+{
+    if ((stack_min <= state->threshold) && (state->warning_flag == 0U))
+    {
+        state->warning_flag = 1U;
+        App_SendReply("WARNING,STACK=%s,FREE=%u\r\n", name, (unsigned)stack_min);
+    }
+}
 
 static void App_SystemMonitorTask(void *argument)
 {
     TickType_t last_wake_time = xTaskGetTickCount();
     (void)argument;
 
+    App_WatchdogInit();
+
     for (;;)
     {
         vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(500U));
         /* 用高水位线监控任务栈余量，便于后续调栈。 */
         g_app_state.emergency_stack_min = uxTaskGetStackHighWaterMark(g_emergency_task_handle);
+        App_CheckStackWarning(g_app_state.emergency_stack_min, "emergency_stack", &g_emergency_stack_warning);
+
         g_app_state.monitor_stack_min = uxTaskGetStackHighWaterMark(g_monitor_task_handle);
+        App_CheckStackWarning(g_app_state.monitor_stack_min, "monitor_stack", &g_monitor_stack_warning);
+
         g_app_state.data_stack_min = uxTaskGetStackHighWaterMark(g_data_task_handle);
+        App_CheckStackWarning(g_app_state.data_stack_min, "data_stack", &g_data_stack_warning);
+
         g_app_state.comm_stack_min = uxTaskGetStackHighWaterMark(g_comm_task_handle);
+        App_CheckStackWarning(g_app_state.comm_stack_min, "comm_stack", &g_comm_stack_warning);
+
         g_app_state.ui_stack_min = uxTaskGetStackHighWaterMark(g_ui_task_handle);
+        App_CheckStackWarning(g_app_state.ui_stack_min, "ui_stack", &g_ui_stack_warning);
+
         App_WatchdogRefresh();
     }
 }
@@ -212,7 +264,7 @@ static void App_DataAcqTask(void *argument)
 
     for (;;)
     {
-        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(200U));
+        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(2000U));
 
         /* 采样任务负责把不同传感器结果整理成统一数据帧。 */
         frame.timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -228,7 +280,7 @@ static void App_DataAcqTask(void *argument)
             frame.humidity_tenths = APP_INVALID_TEMPERATURE_VALUE;
         }
 
-        if (BSP_Smoke_ReadRaw(&smoke_raw) == HAL_OK)
+        if (g_smoke_available && (BSP_Smoke_ReadRaw(&smoke_raw) == HAL_OK))
         {
             frame.smoke_raw = smoke_raw;
             frame.smoke_percent = BSP_Smoke_RawToPercent(smoke_raw);
@@ -262,7 +314,10 @@ static void App_CommTask(void *argument)
     (void)argument;
 
     xEventGroupWaitBits(g_app_events, APP_STARTUP_READY_MASK, pdFALSE, pdTRUE, portMAX_DELAY);
-    App_SendReply("READY,THR=%u\r\n", g_app_state.smoke_threshold_raw);
+    App_SendReply("READY,UART=USART1,BAUD=115200,THR=%u,SMOKE=%u,OLED=%u\r\n",
+                  g_app_state.smoke_threshold_raw,
+                  g_smoke_available,
+                  g_oled_available);
 
     for (;;)
     {
@@ -278,7 +333,11 @@ static void App_CommTask(void *argument)
         App_DrainCommQueue();
         frame = g_app_state.latest_frame;
 
-        if (strncmp(g_uart_command_buffer, "GET", 3U) == 0)
+        if (strcmp(g_uart_command_buffer, "PING") == 0)
+        {
+            App_SendReply("PONG\r\n");
+        }
+        else if (strcmp(g_uart_command_buffer, "GET") == 0)
         {
             if (frame.dht_valid)
             {
@@ -292,11 +351,14 @@ static void App_CommTask(void *argument)
             }
 
             snprintf(line, sizeof(line),
-                     "STATUS,T=%s,H=%s,SMOKE=%u,%u%%,ALARM=%u,THR=%u,STACK=%u/%u/%u/%u/%u\r\n",
+                     "STATUS,T=%s,H=%s,SMOKE=%u,%u%%,ALARM=%u,THR=%u,DEV=%u/%u/%u,STACK=%u/%u/%u/%u/%u\r\n",
                      temp_text, humi_text,
                      frame.smoke_raw, frame.smoke_percent,
                      g_app_state.alarm_latched,
                      g_app_state.smoke_threshold_raw,
+                     frame.dht_valid,
+                     g_smoke_available,
+                     g_oled_available,
                      (unsigned)g_app_state.emergency_stack_min,
                      (unsigned)g_app_state.monitor_stack_min,
                      (unsigned)g_app_state.data_stack_min,
@@ -304,11 +366,11 @@ static void App_CommTask(void *argument)
                      (unsigned)g_app_state.ui_stack_min);
             App_SendReply("%s", line);
         }
-        else if (strncmp(g_uart_command_buffer, "HELP", 4U) == 0)
+        else if (strcmp(g_uart_command_buffer, "HELP") == 0)
         {
-            App_SendReply("CMD: GET | HELP | CLEAR | THR=0..4095\r\n");
+            App_SendReply("CMD: PING | GET | HELP | CLEAR | THR=0..4095\r\n");
         }
-        else if (strncmp(g_uart_command_buffer, "CLEAR", 5U) == 0)
+        else if (strcmp(g_uart_command_buffer, "CLEAR") == 0)
         {
             App_SendReply(App_ClearAlarmIfSafe() ? "ALARM,CLEARED\r\n" : "ALARM,BUSY\r\n");
         }
@@ -344,6 +406,11 @@ static void App_UIDisplayTask(void *argument)
     for (;;)
     {
         vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(100U));
+
+        if (!g_oled_available)
+        {
+            continue;
+        }
 
         /* 如果本周期没有新数据，就继续显示上一帧，保证界面稳定。 */
         if (xQueueReceive(g_ui_queue, &frame, 0U) != pdPASS)
@@ -428,13 +495,26 @@ static void App_StartUartReception(void)
 static void App_SendReply(const char *format, ...)
 {
     char buffer[160];
+    uint16_t length;
     va_list args;
 
     va_start(args, format);
     vsnprintf(buffer, sizeof(buffer), format, args);
     va_end(args);
+    length = (uint16_t)strlen(buffer);
 
-    HAL_UART_Transmit(&huart1, (uint8_t *)buffer, (uint16_t)strlen(buffer), HAL_MAX_DELAY);
+    /* Early boot diagnostics run before FreeRTOS mutexes are created. */
+    if ((g_uart_tx_mutex == NULL) || (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED))
+    {
+        HAL_UART_Transmit(&huart1, (uint8_t *)buffer, length, HAL_MAX_DELAY);
+        return;
+    }
+
+    if (xSemaphoreTake(g_uart_tx_mutex, pdMS_TO_TICKS(100U)) == pdPASS)
+    {
+        HAL_UART_Transmit(&huart1, (uint8_t *)buffer, length, HAL_MAX_DELAY);
+        xSemaphoreGive(g_uart_tx_mutex);
+    }
 }
 
 static uint8_t App_FlashSelfTest(void)

@@ -59,14 +59,33 @@ void DHT11_SetGPIOMode(uint32_t mode, uint32_t pull)
  * @brief  读取DHT11一个字节数据
  * @retval 返回8位数据（1字节）
  */
-uint8_t DHT11_ReadByte(void)
+static HAL_StatusTypeDef DHT11_WaitForPinState(GPIO_PinState state, uint32_t timeout_us)
+{
+    uint32_t start_tick = DWT_GetTick();
+    uint32_t timeout_ticks = timeout_us * (SystemCoreClock / 1000000U);
+
+    while (HAL_GPIO_ReadPin(DHT11_DATA_GPIO_Port, DHT11_DATA_Pin) != state)
+    {
+        if ((DWT_GetTick() - start_tick) >= timeout_ticks)
+        {
+            return HAL_TIMEOUT;
+        }
+    }
+
+    return HAL_OK;
+}
+
+static HAL_StatusTypeDef DHT11_ReadByte(uint8_t *value_out)
 {
     uint8_t value = 0;
 
     for (uint8_t i = 0; i < 8; i++)
     {
         // 等待信号线变高，表示开始传输第i位数据
-        while (HAL_GPIO_ReadPin(DHT11_DATA_GPIO_Port, DHT11_DATA_Pin) == GPIO_PIN_RESET);
+        if (DHT11_WaitForPinState(GPIO_PIN_SET, 100U) != HAL_OK)
+        {
+            return HAL_TIMEOUT;
+        }
 
         DWT_DelayUs(40);  // 延时40微秒，判断数据位是0还是1
 
@@ -76,12 +95,16 @@ uint8_t DHT11_ReadByte(void)
             value |= (1 << (7 - i));  // 把对应位设置为1
 
             // 等待信号线变低，准备接收下一位
-            while (HAL_GPIO_ReadPin(DHT11_DATA_GPIO_Port, DHT11_DATA_Pin) == GPIO_PIN_SET);
+            if (DHT11_WaitForPinState(GPIO_PIN_RESET, 100U) != HAL_OK)
+            {
+                return HAL_TIMEOUT;
+            }
         }
         // 如果40us后线为低，则该位为0，直接继续下一位
     }
 
-    return value;
+    *value_out = value;
+    return HAL_OK;
 }
 
 
@@ -93,6 +116,11 @@ uint8_t DHT11_ReadByte(void)
 HAL_StatusTypeDef DHT11_ReadData(DHT11_DATA_TYPEDEF *data)
 {
     uint8_t retry = 0;
+
+    if (data == NULL)
+    {
+        return HAL_ERROR;
+    }
 
     // 1. 主机拉低总线，发送起始信号（至少18ms）
     DHT11_SetGPIOMode(GPIO_MODE_OUTPUT_PP, GPIO_NOPULL);     // 设置为推挽输出
@@ -108,7 +136,7 @@ HAL_StatusTypeDef DHT11_ReadData(DHT11_DATA_TYPEDEF *data)
     retry = 0;
     while (HAL_GPIO_ReadPin(DHT11_DATA_GPIO_Port, DHT11_DATA_Pin) == GPIO_PIN_SET)
     {
-        if (++retry > 100)
+        if (++retry > 200)
             return HAL_ERROR;    // 超时无响应，读取失败
         DWT_DelayUs(1);
     }
@@ -117,7 +145,7 @@ HAL_StatusTypeDef DHT11_ReadData(DHT11_DATA_TYPEDEF *data)
     retry = 0;
     while (HAL_GPIO_ReadPin(DHT11_DATA_GPIO_Port, DHT11_DATA_Pin) == GPIO_PIN_RESET)
     {
-        if (++retry > 100)
+        if (++retry > 200)
             return HAL_ERROR;    // 超时，读取失败
         DWT_DelayUs(1);
     }
@@ -126,17 +154,20 @@ HAL_StatusTypeDef DHT11_ReadData(DHT11_DATA_TYPEDEF *data)
     retry = 0;
     while (HAL_GPIO_ReadPin(DHT11_DATA_GPIO_Port, DHT11_DATA_Pin) == GPIO_PIN_SET)
     {
-        if (++retry > 100)
+        if (++retry > 200)
             return HAL_ERROR;    // 超时，读取失败
         DWT_DelayUs(1);
     }
 
     // 4. 读取5字节数据（湿度整数、小数，温度整数、小数，校验和）
-    data->humi_int   = DHT11_ReadByte();
-    data->humi_deci  = DHT11_ReadByte();
-    data->temp_int   = DHT11_ReadByte();
-    data->temp_deci  = DHT11_ReadByte();
-    data->check_sum  = DHT11_ReadByte();
+    if ((DHT11_ReadByte(&data->humi_int) != HAL_OK) ||
+        (DHT11_ReadByte(&data->humi_deci) != HAL_OK) ||
+        (DHT11_ReadByte(&data->temp_int) != HAL_OK) ||
+        (DHT11_ReadByte(&data->temp_deci) != HAL_OK) ||
+        (DHT11_ReadByte(&data->check_sum) != HAL_OK))
+    {
+        return HAL_TIMEOUT;
+    }
 
     // 5. 校验数据是否正确
     uint8_t sum = data->humi_int + data->humi_deci + data->temp_int + data->temp_deci;
@@ -145,4 +176,3 @@ HAL_StatusTypeDef DHT11_ReadData(DHT11_DATA_TYPEDEF *data)
 
 
 /*********************************************END OF FILE**********************/
-

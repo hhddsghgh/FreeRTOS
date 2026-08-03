@@ -24,7 +24,6 @@ typedef struct
 /* 函数声明 */
 void DHT11_GPIO_Config(void);
 void DHT11_SetGPIOMode(uint32_t mode, uint32_t pull);
-uint8_t DHT11_ReadByte(void);
 HAL_StatusTypeDef DHT11_ReadData(DHT11_DATA_TYPEDEF *dht11_data);
 
 

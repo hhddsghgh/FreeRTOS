@@ -29,6 +29,10 @@
 #ifndef FREERTOS_CONFIG_H
 #define FREERTOS_CONFIG_H
 
+/* Route exception vectors directly to the naked Cortex-M3 port handlers. */
+#define vPortSVCHandler       SVC_Handler
+#define xPortPendSVHandler    PendSV_Handler
+
 /******************************************************************************/
 /* Hardware description related definitions. **********************************/
 /******************************************************************************/
@@ -72,7 +76,7 @@
 
 #define configSUPPORT_STATIC_ALLOCATION              1                        /* 允许使用静态创建任务/队列等 API。 */
 #define configSUPPORT_DYNAMIC_ALLOCATION             1                        /* 允许使用动态内存分配 API，如 xTaskCreate。 */
-#define configTOTAL_HEAP_SIZE                        4096U                    /* FreeRTOS 堆总大小，单位字节，供 heap_4.c 等堆实现使用。 */
+#define configTOTAL_HEAP_SIZE                        12288U                   /* FreeRTOS 堆总大小，单位字节，供 heap_4.c 等堆实现使用。 */
 #define configAPPLICATION_ALLOCATED_HEAP             0                        /* 0 表示堆数组由 FreeRTOS 自己定义，1 表示用户自行提供 ucHeap。 */
 #define configSTACK_ALLOCATION_FROM_SEPARATE_HEAP    0                        /* 是否从独立堆中分配任务栈，0 表示与普通内存分配共用同一堆。 */
 #define configUSE_MINI_LIST_ITEM                     0                        /* 是否使用精简版列表项结构，通常保持 0。 */
